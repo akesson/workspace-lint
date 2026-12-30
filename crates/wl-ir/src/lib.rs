@@ -162,7 +162,12 @@ use serde::{Deserialize, Serialize};
 /// `#[automatically_derived]` impl, or a derive on a macro-made type, as
 /// `Derived` — deletable with the type, which would orphan the impl — the
 /// misleading-absence bump trigger, layout unchanged.
-pub const SCHEMA_VERSION: u32 = 16;
+/// 17 — [`ItemFact`] gained [`ItemFact::through_macro`]: the user declared the
+/// item and a macro re-emitted it (`#[component] pub fn Slack`).
+/// A pre-17 fragment cannot tell such an item from one the macro invented,
+/// so unused-pub would keep skipping every component — the
+/// misleading-absence bump trigger.
+pub const SCHEMA_VERSION: u32 = 17;
 
 /// One crate's contribution to the IR, emitted during that crate's compilation
 /// and written to `$WL_IR_OUT/<crate>.wlir`. Phase 2 assembles these.
@@ -571,11 +576,26 @@ pub struct ItemFact {
     /// there is no editable token: private items (rustc lowers inherited
     /// visibility to an empty span at the item's first token), trait-declaration
     /// and trait-impl items (visibility isn't independently controllable — no
-    /// token), the crate root, and any macro-generated item (the token lives in
-    /// the macro definition, never a write surface). `#[serde(default)]` keeps
+    /// token), the crate root, and any item whose token lives in a macro
+    /// definition. A macro that reuses the user's token leaves it here, on
+    /// every item it put the token on: see [`Self::through_macro`]. `#[serde(default)]` keeps
     /// pre-`vis_span` fragments loadable.
     #[serde(default)]
     pub vis_span: Option<Span>,
+    /// The user declared this item, but what compiles is a macro's re-emission
+    /// of it: `#[component] pub fn Slack`. [`Self::span`] is then from an
+    /// expansion, while [`Self::vis_span`] starts the written declaration (or
+    /// is `None`: the user's item is private, or public by the macro's doing).
+    ///
+    /// `false` when the macro invented the item, even out of the user's own
+    /// tokens: a derive's `builder()` borrows the struct's `pub`, a generated
+    /// `SlackProps` the fn's `pub` *and* its name's span — but neither
+    /// `pub fn builder` nor `pub struct SlackProps` is in the source. Also
+    /// `false` for items not from an expansion. A macro emitting the
+    /// declaration at several paths (`#[automock]`) sets it on each: they share
+    /// one [`Self::vis_span`], which is how the assembler reunites them.
+    #[serde(default)]
+    pub through_macro: bool,
     /// The export-shaped attributes on this def, from the small closed set the
     /// reachability analysis roots on: `no_mangle`, `export_name`, `used`. An
     /// FFI-exported item has no Rust referrer, so without these it reads as
@@ -859,6 +879,7 @@ mod transport_tests {
                 }),
                 full_span: None,
                 vis_span: None,
+                through_macro: false,
                 attrs: vec![],
                 self_kind: None,
                 self_copy: None,
@@ -923,7 +944,7 @@ mod transport_tests {
         );
         assert_eq!(
             size_of::<ArchivedItemFact>(),
-            180,
+            184,
             "ArchivedItemFact layout changed"
         );
         assert_eq!(

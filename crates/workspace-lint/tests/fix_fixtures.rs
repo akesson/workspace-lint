@@ -326,6 +326,20 @@ fn fix_unused_pub_delete_custom_derive() {
 }
 
 #[test]
+fn fix_unused_pub_component_not_edited() {
+    // An item declared through an attribute macro is reported but neither
+    // narrowed nor deleted, and what only it uses (`MIN_TIER`) stays too.
+    let stderr = run_fix_fixture("fix__unused_pub_component_not_edited");
+    for want in [
+        "pub fn `Slack` in crate `ui` appears unused",
+        "pub fn `Row` in crate `ui` is only used inside the crate",
+        "not auto-fixed: a macro rewrites this item",
+    ] {
+        assert!(stderr.contains(want), "missing {want:?}:\n{stderr}");
+    }
+}
+
+#[test]
 fn fix_unused_pub_delete_glob_reexport() {
     // A dead item behind `pub use m::*` is deleted while the glob keeps
     // re-exporting something; the module whose every public item is dead

@@ -18,6 +18,7 @@ use wl_ir::Span;
 use super::assembly::{Assembly, CANDIDATE_KINDS, Category, Reach};
 use super::clippy_guard::NarrowUnmask;
 use super::covering_configs;
+use super::expansions::Origin;
 use super::removal::{DegreeView, RemovalSet};
 
 /// How a candidate is used, unioned across every extracted config. Mirrors the
@@ -32,8 +33,9 @@ pub enum PubUsage {
     /// test reach — not dead, and tightening would break the referencing test
     /// (`pub(crate)` cannot reach an integration-test crate). Leave alone.
     CrossCrate,
-    /// Reached only through dispatch or linker export (external/internal trait
-    /// dispatch, `#[no_mangle]`-style export roots). No direct edge to judge,
+    /// Reached only through dispatch, linker export or the test harness
+    /// (external/internal trait dispatch, `#[no_mangle]`-style export roots,
+    /// `#[test]` fns). No direct edge to judge,
     /// but provably not dead — leave alone. (This class retires the
     /// `ffi_no_mangle_export` false positive syn couldn't avoid. Dispatch
     /// edges carry no unit provenance, so a dispatched-only-from-tests item
@@ -93,13 +95,22 @@ pub struct PubCandidate {
     pub category: Category,
     pub usage: PubUsage,
     /// Whole-definition span (on-disk byte offsets; see [`wl_ir::Span`]) — the
-    /// diagnostic-anchor line (the signature).
+    /// diagnostic-anchor line (the signature). For a
+    /// [`through_macro`](Self::through_macro) item, the `pub` the user wrote,
+    /// not the macro invocation its def span projects to.
     pub span: Option<Span>,
     /// Whole-**item** span (attrs/doc through body) — the `--fix` *delete*
-    /// write surface (see [`wl_ir::ItemFact::full_span`]).
+    /// write surface (see [`wl_ir::ItemFact::full_span`]). `None` for a
+    /// [`through_macro`](Self::through_macro) item, in whichever config.
     pub full_span: Option<Span>,
     /// Visibility-token span — the `--fix` *tighten* write surface.
     pub vis_span: Option<Span>,
+    /// The user declared the item, but what compiles is a macro's re-emission
+    /// of it (`#[component] pub fn Card`). The verdict is as good as any
+    /// other; no edit is — the macro may put the same `pub` on items it
+    /// generates, and the item's extent is unknown — so fixes are shown,
+    /// never applied.
+    pub through_macro: bool,
     /// Named in a `pub` item's signature under some config: tightening would
     /// not compile (E0446 / `private_interfaces`) — must stay `pub`.
     pub signature_exposed: bool,
@@ -171,6 +182,84 @@ struct Fold {
     glob_reexported: bool,
     /// See [`PubCandidate::test_users`].
     test_users: BTreeSet<TestUser>,
+    /// The written `pub` of a [`PubCandidate::through_macro`] def. Any config
+    /// seeing one is enough: a `#[cfg_attr(test, component)]` item is plain
+    /// source to the others, yet an edit reaches the macro's output too.
+    through_macro: Option<Span>,
+    /// The `--test` harness generated a descriptor const at this path. A fn
+    /// can only share its path with a const that way, so it is a test: an
+    /// entry point nothing names.
+    test_descriptor: bool,
+}
+
+impl Fold {
+    /// Union `other`'s facts into this one: the two describe one declaration.
+    fn absorb(&mut self, other: Fold) {
+        self.cross |= other.cross;
+        self.intra |= other.intra;
+        self.prod_cross |= other.prod_cross;
+        self.prod_intra |= other.prod_intra;
+        self.intra_home |= other.intra_home;
+        self.dispatch |= other.dispatch;
+        self.signature_exposed |= other.signature_exposed;
+        self.externally_reachable |= other.externally_reachable;
+        self.reexport_target |= other.reexport_target;
+        self.dead_members |= other.dead_members;
+        self.dead_fields |= other.dead_fields;
+        self.glob_reexported |= other.glob_reexported;
+        self.test_users.extend(other.test_users);
+        self.through_macro = self.through_macro.take().or(other.through_macro);
+        self.test_descriptor |= other.test_descriptor;
+    }
+}
+
+/// The def an identity is reported as: the first config's that declares it.
+type Display<'a> = BTreeMap<String, (&'a Assembly, String)>;
+
+/// A macro can emit one declaration at several paths (`#[automock]` copies
+/// `Foo::bar` to `MockFoo::bar`, a sync/async pair shares one `pub fn get`).
+/// The user wrote, and can only change, the one: judge the paths sharing its
+/// `pub` token together, reported as the one the user most likely wrote.
+fn unite_copies(folds: &mut BTreeMap<String, Fold>, display: &mut Display<'_>) {
+    // Per crate: the lib's and the bin's compile of one shared module file
+    // are two items, each judged in its own crate.
+    let krate = |id: &str| display.get(id).map(|(a, key)| a.defs[key].krate.clone());
+    let mut declarations: BTreeMap<(String, String, u32), Vec<String>> = folds
+        .iter()
+        .filter_map(|(id, f)| {
+            let pub_token = f.through_macro.as_ref()?;
+            Some((krate(id)?, pub_token.file.clone(), pub_token.lo))
+        })
+        .map(|declaration| (declaration, Vec::new()))
+        .collect();
+    if declarations.is_empty() {
+        return;
+    }
+    for (id, (assembly, key)) in display.iter() {
+        let def = &assembly.defs[key];
+        let Some(vis) = &def.vis_span else { continue };
+        let declaration = (def.krate.clone(), vis.file.clone(), vis.lo);
+        if let Some(ids) = declarations.get_mut(&declaration) {
+            ids.push(id.clone());
+        }
+    }
+    for ids in declarations.into_values().filter(|ids| ids.len() > 1) {
+        // If all came through the macro, the shortest: a copy's name decorates
+        // the written one (`Foo` → `MockFoo`).
+        let rank = |id: &&String| {
+            let (assembly, key) = &display[*id];
+            (assembly.defs[key].through_macro, id.len())
+        };
+        let Some(reported) = ids.iter().min_by_key(rank).cloned() else {
+            continue;
+        };
+        for id in ids.into_iter().filter(|id| *id != reported) {
+            display.remove(&id);
+            if let Some(copy) = folds.remove(&id) {
+                folds.entry(reported.clone()).or_default().absorb(copy);
+            }
+        }
+    }
 }
 
 pub(super) fn compute(configs: &[(String, Assembly)]) -> Vec<PubCandidate> {
@@ -222,7 +311,7 @@ fn compute_impl(
     // display fields (spans, kind, category) come from the first config that
     // defines the identity — matrix order, primary first.
     let mut folds: BTreeMap<String, Fold> = BTreeMap::new();
-    let mut display: BTreeMap<String, (&Assembly, String)> = BTreeMap::new();
+    let mut display = Display::new();
 
     for (ci, (_, assembly)) in configs.iter().enumerate() {
         let view = &views[ci];
@@ -235,15 +324,6 @@ fn compute_impl(
                 || !def.category.is_candidate()
                 || !CANDIDATE_KINDS.contains(&def.kind.as_str())
             {
-                continue;
-            }
-            // A macro-generated def has no editable visibility token (its
-            // span is projected to the invocation site, display-only), so it
-            // is never an actionable unused-pub candidate. This also strips
-            // the `--test` harness's public `TestDescAndFn` const generated
-            // per `#[test]` fn, which shadows the (private) fn at the same
-            // path and would otherwise flood the verdict.
-            if def.span.as_ref().is_some_and(|s| s.from_expansion) {
                 continue;
             }
             let fold = folds.entry(def.path.clone()).or_default();
@@ -278,6 +358,17 @@ fn compute_impl(
             if let Some(users) = view.test_users.get(key) {
                 fold.test_users.extend(users.iter().cloned());
             }
+            // An item a macro invented (a derive's `builder()`, `#[cached]`'s
+            // `fib_no_cache`) is not the user's to act on, so it is never a candidate itself. What it
+            // shares a path with may be (a route macro's `struct list` next to
+            // the user's `fn list`), and a use of either is a use of the name.
+            if def.pub_from_macro() || assembly.expansions.invented(key) {
+                fold.test_descriptor |= def.kind == "const";
+                continue;
+            }
+            if def.through_macro && fold.through_macro.is_none() {
+                fold.through_macro = def.vis_span.clone();
+            }
             display
                 .entry(def.path.clone())
                 .or_insert_with(|| (assembly, key.clone()));
@@ -288,9 +379,22 @@ fn compute_impl(
     // (harness flag off) credits the identity directly — merged after the main
     // fold so it only ever ORs into identities some config actually defines
     // (a foreign-only identity has no display def and no candidate anyway).
+    //
+    // Reach of an item a macro invented holds for the declarations it was
+    // emitted with, as in the per-config fold; the configs that did extract
+    // the crate know which.
     for view in views {
         for (id, fr) in view.foreign_reach {
-            if let Some(fold) = folds.get_mut(id.as_str()) {
+            let declared = configs.iter().flat_map(|(_, a)| {
+                let key = a.key_for_identity(id);
+                key.into_iter()
+                    .flat_map(|k| a.expansions.credited(k, Origin::default(), &a.defs))
+            });
+            let ids = std::iter::once(id.as_str()).chain(declared.map(|(path, _)| path));
+            for id in ids {
+                let Some(fold) = folds.get_mut(id) else {
+                    continue;
+                };
                 fold.cross |= fr.cross;
                 fold.intra |= fr.intra;
                 fold.prod_cross |= fr.prod_cross;
@@ -301,17 +405,19 @@ fn compute_impl(
         }
     }
 
+    unite_copies(&mut folds, &mut display);
+
     folds
         .into_iter()
-        .map(|(id, fold)| {
-            let (assembly, key) = &display[&id];
+        .filter_map(|(id, fold)| {
+            let (assembly, key) = display.get(&id)?;
             let def = &assembly.defs[key];
             let usage = if fold.prod_cross || (fold.cross && fold.prod_intra) {
                 // Production cross-crate reach; or production intra reach plus
                 // cross-crate TEST reach (tightening would break the
                 // referencing test — `pub(crate)` cannot reach it).
                 PubUsage::CrossCrate
-            } else if fold.dispatch {
+            } else if fold.dispatch || (fold.test_descriptor && def.kind == "fn") {
                 PubUsage::DispatchReached
             } else if fold.prod_intra {
                 PubUsage::IntraCrate
@@ -321,16 +427,18 @@ fn compute_impl(
             } else {
                 PubUsage::Unused
             };
-            PubCandidate {
+            let through_macro = fold.through_macro.is_some();
+            Some(PubCandidate {
                 krate: def.krate.clone(),
                 name: id.rsplit("::").next().unwrap_or(&id).to_string(),
                 kind: def.kind.clone(),
                 category: def.category,
                 usage,
                 narrow_unmask: assembly.narrow_unmask(key, def),
-                span: def.span.clone(),
-                full_span: def.full_span.clone(),
-                vis_span: def.vis_span.clone(),
+                span: fold.through_macro.clone().or_else(|| def.span.clone()),
+                through_macro,
+                full_span: def.full_span.clone().filter(|_| !through_macro),
+                vis_span: fold.through_macro.or_else(|| def.vis_span.clone()),
                 signature_exposed: fold.signature_exposed,
                 externally_reachable: fold.externally_reachable,
                 reexport_target: fold.reexport_target,
@@ -344,7 +452,7 @@ fn compute_impl(
                     Vec::new()
                 },
                 id,
-            }
+            })
         })
         .collect()
 }

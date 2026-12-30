@@ -33,6 +33,7 @@ fn item(path: &[&str], key: &str, kind: &str, parent: Option<&str>) -> ItemFact 
         span: span(),
         full_span: span(),
         vis_span: None,
+        through_macro: false,
         attrs: Vec::new(),
         self_kind: None,
         self_copy: None,
@@ -3582,6 +3583,476 @@ fn pub_candidates_guards_and_export_roots() {
     assert_eq!(re.vis_span.as_ref().map(|s| (s.lo, s.hi)), Some((0, 3)));
     assert_eq!(re.name, "reexported");
     assert_eq!(re.kind, "fn");
+}
+
+/// `it` as a macro's output: projected span, no deletable extent.
+fn expanded(mut it: ItemFact) -> ItemFact {
+    it.span.as_mut().unwrap().from_expansion = true;
+    it.full_span = None;
+    it
+}
+
+/// An item a macro re-emitted from the user's own declaration
+/// (`#[component] pub fn Card`) is judged and anchored at that declaration;
+/// one the macro invented (`builder`) is not a candidate.
+#[test]
+fn macro_emitted_item_is_judged_iff_the_user_declared_it() {
+    let mut card = expanded(item(&["ui", "Card"], "K_C", "fn", Some("mod")));
+    card.through_macro = true;
+    card.vis_span = Some(Span {
+        line: 2,
+        ..span().unwrap()
+    });
+    let builder = expanded(item(&["ui", "builder"], "K_B", "fn", Some("mod")));
+    let plain = item(&["ui", "plain"], "K_P", "fn", Some("mod"));
+    let m = model(vec![(
+        "default",
+        vec![frag("ui", vec![card, builder, plain], vec![])],
+    )]);
+
+    let cands = m.pub_candidates();
+    let got: Vec<_> = cands
+        .iter()
+        .map(|c| {
+            (
+                c.id.as_str(),
+                c.through_macro,
+                c.span.as_ref().unwrap().line,
+            )
+        })
+        .collect();
+    assert_eq!(got, [("ui::Card", true, 2), ("ui::plain", false, 1)]);
+    assert_eq!(cands[0].usage, PubUsage::Unused);
+}
+
+/// `#[cfg_attr(test, component)] pub fn Row`: hand-written in the first
+/// config, macro-emitted in the second. One config is enough to make the item
+/// uneditable.
+#[test]
+fn through_macro_in_any_config_makes_the_item_uneditable() {
+    let row = || item(&["ui", "Row"], "K_R", "fn", Some("mod"));
+    let mut emitted = expanded(row());
+    emitted.through_macro = true;
+    emitted.vis_span = Some(Span {
+        line: 2,
+        ..span().unwrap()
+    });
+    let m = model(vec![
+        ("build", vec![frag("ui", vec![row()], vec![])]),
+        ("test", vec![frag("ui", vec![emitted], vec![])]),
+    ]);
+    let cands = m.pub_candidates();
+    assert_eq!(cands.len(), 1);
+    assert!(cands[0].through_macro);
+    assert!(cands[0].full_span.is_none(), "not deletable either");
+    assert_eq!(cands[0].span.as_ref().unwrap().line, 2);
+}
+
+/// The same path declared in two places (`#[cfg_attr(x, path = "b.rs")] mod
+/// m;`): the anchor and the `pub` to edit must come from one declaration.
+#[test]
+fn through_macro_anchor_and_vis_token_come_from_one_def() {
+    let at = |file: &str, lo| {
+        Some(Span {
+            file: file.into(),
+            lo,
+            hi: lo + 3,
+            line: lo,
+            from_expansion: false,
+        })
+    };
+    let mut plain = item(&["ui", "m", "Row"], "K_A", "fn", Some("mod"));
+    plain.vis_span = at("m.rs", 50);
+    let mut emitted = expanded(item(&["ui", "m", "Row"], "K_B", "fn", Some("mod")));
+    emitted.through_macro = true;
+    emitted.vis_span = at("b.rs", 7);
+    let m = model(vec![
+        ("build", vec![frag("ui", vec![plain], vec![])]),
+        ("x", vec![frag("ui", vec![emitted], vec![])]),
+    ]);
+    let cands = m.pub_candidates();
+    assert_eq!(cands[0].span, at("b.rs", 7));
+    assert_eq!(cands[0].vis_span, at("b.rs", 7));
+}
+
+/// An automock-style macro keeps the user's `Foo::bar` and copies it to
+/// `MockFoo::bar` under the same written `pub`. That is one declaration: the
+/// copy is not reported, and what uses it counts for the original.
+#[test]
+fn copies_of_one_declaration_are_judged_together() {
+    let mut original = item(&["ui", "bar"], "K_O", "fn", Some("mod"));
+    original.vis_span = span();
+    let copy = |path: &[&str], key| {
+        let mut it = expanded(item(path, key, "fn", Some("mod")));
+        it.through_macro = true;
+        it.vis_span = span();
+        it
+    };
+    let judge = |items, target: &[&str], key| {
+        let app = frag(
+            "app",
+            vec![],
+            vec![edge(&["app", "main"], target, key, false)],
+        );
+        let m = model(vec![("default", vec![frag("ui", items, vec![]), app])]);
+        m.pub_candidates()
+            .into_iter()
+            .map(|c| (c.id, c.usage, c.through_macro))
+            .collect::<Vec<_>>()
+    };
+    let mock = || copy(&["ui", "a_mock", "bar"], "K_M");
+    let want = vec![("ui::bar".to_string(), PubUsage::CrossCrate, true)];
+    assert_eq!(
+        judge(vec![mock(), original.clone()], &["ui", "bar"], "K_O"),
+        want
+    );
+    assert_eq!(
+        judge(vec![mock(), original], &["ui", "a_mock", "bar"], "K_M"),
+        want
+    );
+    // Both emitted (a sync and an async flavour): still one finding.
+    let flavours = vec![
+        copy(&["ui", "aio", "get"], "K_1"),
+        copy(&["ui", "sync", "get"], "K_2"),
+    ];
+    assert_eq!(
+        judge(flavours, &["ui", "sync", "get"], "K_2"),
+        [("ui::aio::get".to_string(), PubUsage::CrossCrate, true)]
+    );
+    // Both emitted, one a mock sorting first: the user wrote the other.
+    let mocked = vec![mock(), copy(&["ui", "zed", "bar"], "K_Z")];
+    assert_eq!(
+        judge(mocked, &["ui", "zed", "bar"], "K_Z"),
+        [("ui::zed::bar".to_string(), PubUsage::CrossCrate, true)]
+    );
+}
+
+/// A route-style macro emits the user's fn plus an invented struct of the
+/// same name; `app` mounting the struct is a use of what the user declared.
+#[test]
+fn reach_of_an_invented_companion_counts_for_the_declared_item() {
+    let mut list = expanded(item(&["ui", "list"], "K_FN", "fn", Some("mod")));
+    list.through_macro = true;
+    list.vis_span = span();
+    let companion = expanded(item(&["ui", "list"], "K_ST", "struct", Some("mod")));
+    let app = frag(
+        "app",
+        vec![],
+        vec![edge(&["app", "main"], &["ui", "list"], "K_ST", false)],
+    );
+    let m = model(vec![(
+        "default",
+        vec![frag("ui", vec![list, companion], vec![]), app],
+    )]);
+    let cands = m.pub_candidates();
+    assert_eq!(cands.len(), 1);
+    assert_eq!(
+        (cands[0].kind.as_str(), cands[0].usage),
+        ("fn", PubUsage::CrossCrate)
+    );
+}
+
+/// `it` as declared by the user at `line` and emitted by a macro there.
+fn declared(it: ItemFact, line: u32) -> ItemFact {
+    let mut it = emitted_at(it, line);
+    it.through_macro = true;
+    it.vis_span = Some(Span {
+        lo: line * 100 + 20,
+        line,
+        ..span().unwrap()
+    });
+    it
+}
+
+/// `it` as invented by the macro invocation at `line`.
+fn emitted_at(it: ItemFact, line: u32) -> ItemFact {
+    let mut it = expanded(it);
+    let site = it.span.as_mut().unwrap();
+    (site.lo, site.line) = (line * 100, line);
+    it
+}
+
+/// `edge` from the def `key`.
+fn from(key: &str, mut edge: RefEdge) -> RefEdge {
+    edge.from_key = key.into();
+    edge
+}
+
+fn usages(m: &SemanticModel) -> Vec<(String, PubUsage)> {
+    let cands = m.pub_candidates().into_iter();
+    cands.map(|c| (c.id, c.usage)).collect()
+}
+
+/// `#[server(GetUser)] pub fn get_user`: callers name the struct the macro
+/// invents, never the fn. The fn naming that struct itself is no use of it.
+#[test]
+fn use_of_an_invented_companion_is_a_use_of_the_declaration() {
+    let id = |n: &str| format!("ui::{n}");
+    let judge = |mut refs: Vec<RefEdge>| {
+        let items = vec![
+            declared(item(&["ui", "get_user"], "K_FN", "fn", Some("mod")), 1),
+            emitted_at(item(&["ui", "GetUser"], "K_ST", "struct", Some("mod")), 1),
+            declared(item(&["ui", "other"], "K_X", "fn", Some("mod")), 2),
+        ];
+        refs.push(from(
+            "K_FN",
+            edge(&["ui", "get_user"], &["ui", "GetUser"], "K_ST", false),
+        ));
+        let app = frag("app", vec![], refs);
+        model(vec![("default", vec![frag("ui", items, vec![]), app])])
+    };
+    let call = edge(&["app", "main"], &["ui", "GetUser"], "K_ST", false);
+    for (refs, want) in [
+        (vec![], PubUsage::Unused),
+        (vec![call], PubUsage::CrossCrate),
+    ] {
+        assert_eq!(
+            usages(&judge(refs)),
+            [(id("get_user"), want), (id("other"), PubUsage::Unused)]
+        );
+    }
+    // Re-exporting the struct pins the `pub` the fn shares with it. A `pub use`
+    // in the fn's own module is the macro's (Dioxus' `Row_completions`).
+    let reexport = |module: &[&str]| {
+        let e = edge(module, &["ui", "GetUser"], "K_ST", true);
+        judge(vec![e]).pub_candidates()[0].reexport_target
+    };
+    assert_eq!((reexport(&["ui", "api"]), reexport(&["ui"])), (true, false));
+}
+
+/// `jobs! { pub fn send() {} pub fn run() { SendJob::enqueue() } }`: the
+/// user's `run` uses `send` through the struct the macro invented for it.
+#[test]
+fn a_sibling_declaration_using_the_companion_is_a_user() {
+    let mut run = declared(item(&["ui", "run"], "K_R", "fn", Some("mod")), 1);
+    run.vis_span.as_mut().unwrap().lo += 40;
+    let items = vec![
+        declared(item(&["ui", "send"], "K_S", "fn", Some("mod")), 1),
+        run,
+        emitted_at(item(&["ui", "SendJob"], "K_J", "struct", Some("mod")), 1),
+    ];
+    let call = from(
+        "K_R",
+        edge(&["ui", "run"], &["ui", "SendJob"], "K_J", false),
+    );
+    let m = model(vec![("default", vec![frag("ui", items, vec![call])])]);
+    let want = [
+        ("ui::run", PubUsage::Unused),
+        ("ui::send", PubUsage::IntraCrate),
+    ];
+    assert_eq!(usages(&m), want.map(|(id, usage)| (id.to_string(), usage)));
+}
+
+/// Naming what the macro generated for an item, from that item itself or from
+/// the macro's own output, is no use of it.
+#[test]
+fn an_item_naming_its_own_companion_is_unused() {
+    let items = |key: &str| {
+        vec![
+            declared(item(&["ui", "User"], key, "struct", Some("mod")), 1),
+            emitted_at(item(&["ui", "Builder"], "K_B", "struct", Some("mod")), 1),
+            item(&["ui", "User", "build"], "K_M", "fn", Some("impl")),
+        ]
+    };
+    let verdict = |frags| {
+        let all = usages(&model(vec![("default", frags)]));
+        all.into_iter().find(|(id, _)| id == "ui::User").unwrap().1
+    };
+    let to_builder =
+        |key, from_path: &[&str]| from(key, edge(from_path, &["ui", "Builder"], "K_B", false));
+
+    // `impl User { pub fn build() -> Builder }`, written by the user.
+    let method = to_builder("K_M", &["ui", "User", "build"]);
+    assert_eq!(
+        verdict(vec![frag("ui", items("K_U"), vec![method])]),
+        PubUsage::Unused
+    );
+
+    // `impl Optional<Builder> for ()`: no def, no local self type.
+    let mut header = to_builder("K_IMPL", &["ui", "<() as Optional>"]);
+    header.span = emitted_at(item(&["ui", "x"], "K", "fn", None), 1).span;
+    assert_eq!(
+        verdict(vec![frag("ui", items("K_U"), vec![header])]),
+        PubUsage::Unused
+    );
+
+    // The `+test` build keys the same item differently.
+    let own = |key| to_builder(key, &["ui", "User"]);
+    let builds = vec![
+        frag("ui", items("K_U"), vec![own("K_U")]),
+        frag("ui", items("K_U2"), vec![own("K_U2")]),
+    ];
+    assert_eq!(verdict(builds), PubUsage::Unused);
+}
+
+/// `bitflags! { pub struct A.. pub struct B.. }`: `A::empty()` uses `A` only.
+#[test]
+fn a_generated_member_is_a_use_of_its_owner_alone() {
+    let mut b = declared(item(&["ui", "B"], "K_B", "struct", Some("mod")), 1);
+    b.vis_span.as_mut().unwrap().lo += 40;
+    // The impl sits in a `const _` block, hence the path.
+    let path = ["ui", "_", "<impl ui::A>", "empty"];
+    let mut empty = emitted_at(item(&path, "K_E", "fn", Some("impl")), 1);
+    empty.self_type = Some("K_A".into());
+    let items = vec![
+        declared(item(&["ui", "A"], "K_A", "struct", Some("mod")), 1),
+        b,
+        empty,
+    ];
+    let call = edge(&["app", "main"], &path, "K_E", false);
+    let app = frag("app", vec![], vec![call]);
+    let m = model(vec![("default", vec![frag("ui", items, vec![]), app])]);
+    let want = [("ui::A", PubUsage::CrossCrate), ("ui::B", PubUsage::Unused)];
+    assert_eq!(usages(&m), want.map(|(id, usage)| (id.to_string(), usage)));
+}
+
+/// `routes! { pub mod users { pub fn list() {} } }`: the module the user wrote
+/// around `list` doesn't take the credit for `list`'s companion.
+#[test]
+fn a_declared_module_does_not_own_the_companions_in_it() {
+    let mut list = declared(item(&["ui", "users", "list"], "K_L", "fn", Some("mod")), 1);
+    list.vis_span.as_mut().unwrap().lo += 40;
+    let path = ["ui", "users", "ListRoute"];
+    let items = vec![
+        declared(item(&["ui", "users"], "K_M", "mod", Some("mod")), 1),
+        list,
+        emitted_at(item(&path, "K_R", "struct", Some("mod")), 1),
+    ];
+    let call = edge(&["app", "main"], &path, "K_R", false);
+    let app = frag("app", vec![], vec![call]);
+    let m = model(vec![("default", vec![frag("ui", items, vec![]), app])]);
+    assert_eq!(
+        usages(&m),
+        [("ui::users::list".to_string(), PubUsage::CrossCrate)]
+    );
+}
+
+/// `#[automock] impl Foo { pub fn dead() }`: naming the invented `MockFoo` is
+/// no use of the methods in it.
+#[test]
+fn naming_an_invented_container_is_no_use_of_its_members() {
+    let items = vec![
+        emitted_at(item(&["ui", "MockFoo"], "K_M", "struct", Some("mod")), 1),
+        declared(
+            item(&["ui", "MockFoo", "dead"], "K_D", "fn", Some("impl")),
+            1,
+        ),
+    ];
+    let call = edge(&["app", "main"], &["ui", "MockFoo"], "K_M", false);
+    let app = frag("app", vec![], vec![call]);
+    let m = model(vec![("default", vec![frag("ui", items, vec![]), app])]);
+    assert_eq!(
+        usages(&m),
+        [("ui::MockFoo::dead".to_string(), PubUsage::Unused)]
+    );
+}
+
+/// `#[api(DynStore)] pub trait Store`: a method call through the invented
+/// trait is a use of the declared one.
+#[test]
+fn a_method_call_on_an_invented_trait_is_a_use_of_the_declaration() {
+    let load = item(&["ui", "DynStore", "load"], "K_L", "fn", Some("trait"));
+    let items = vec![
+        declared(item(&["ui", "Store"], "K_T", "trait", Some("mod")), 1),
+        emitted_at(item(&["ui", "DynStore"], "K_D", "trait", Some("mod")), 1),
+        load,
+    ];
+    let call = edge(&["app", "main"], &["ui", "DynStore", "load"], "K_L", false);
+    let app = frag("app", vec![], vec![call]);
+    let m = model(vec![("default", vec![frag("ui", items, vec![]), app])]);
+    let store = usages(&m).into_iter().find(|(id, _)| id == "ui::Store");
+    assert_eq!(store.map(|(_, usage)| usage), Some(PubUsage::CrossCrate));
+}
+
+/// The caller's config never extracted `ui` (`[lib] test = false`), so the
+/// use of the invented struct is known by identity only.
+#[test]
+fn foreign_use_of_an_invented_companion_is_credited() {
+    let ui = vec![
+        declared(item(&["ui", "get_user"], "K_FN", "fn", Some("mod")), 1),
+        emitted_at(item(&["ui", "GetUser"], "K_ST", "struct", Some("mod")), 1),
+    ];
+    let call = edge(&["app", "main"], &["ui", "GetUser"], "K_ST", false);
+    let m = model(vec![
+        ("build", vec![frag("ui", ui, vec![])]),
+        ("test", vec![frag("app", vec![], vec![call])]),
+    ]);
+    assert_eq!(
+        usages(&m),
+        [("ui::get_user".to_string(), PubUsage::CrossCrate)]
+    );
+}
+
+/// A call out of an invented item may be the user's (`memo!` moves `a`'s body
+/// into `a_impl`) or make the item live (an exported wrapper): it counts.
+#[test]
+fn a_call_from_an_invented_item_is_a_use() {
+    let items = vec![
+        emitted_at(item(&["ui", "a_impl"], "K_AI", "fn", Some("mod")), 1),
+        declared(item(&["ui", "b"], "K_B", "fn", Some("mod")), 1),
+    ];
+    let call = from("K_AI", edge(&["ui", "a_impl"], &["ui", "b"], "K_B", false));
+    let m = model(vec![("default", vec![frag("ui", items, vec![call])])]);
+    assert_eq!(usages(&m), [("ui::b".to_string(), PubUsage::IntraCrate)]);
+}
+
+/// `#[cached] pub fn fib`: the invented `fib_no_cache` is built from the
+/// user's `pub` and body, so its span looks hand-written. It is still not the
+/// user's item: `fib` is what gets reported.
+#[test]
+fn an_invented_helper_with_a_source_span_is_not_reported() {
+    let fib = declared(item(&["ui", "fib"], "K_F", "fn", Some("mod")), 1);
+    let mut helper = item(&["ui", "fib_no_cache"], "K_H", "fn", Some("mod"));
+    helper.vis_span = fib.vis_span.clone();
+    let call = edge(&["ui", "fib"], &["ui", "fib_no_cache"], "K_H", false);
+    let ui = frag("ui", vec![fib, helper], vec![from("K_F", call)]);
+    assert_eq!(
+        usages(&model(vec![("default", vec![ui])])),
+        [("ui::fib".to_string(), PubUsage::Unused)]
+    );
+}
+
+/// One module file compiled into a lib and a bin: two items, one per crate.
+#[test]
+fn one_declaration_in_two_crates_is_judged_in_each() {
+    let row = |krate, key| {
+        let items = vec![declared(item(&[krate, "Row"], key, "fn", Some("mod")), 1)];
+        frag(krate, items, vec![])
+    };
+    let m = model(vec![(
+        "default",
+        vec![row("server", "K_S"), row("web", "K_W")],
+    )]);
+    assert_eq!(
+        usages(&m),
+        [
+            ("server::Row".to_string(), PubUsage::Unused),
+            ("web::Row".to_string(), PubUsage::Unused)
+        ]
+    );
+}
+
+/// The `--test` harness calls a `#[test]` fn through a const it generates at
+/// the fn's own path: the fn is an entry point, whatever its visibility.
+#[test]
+fn a_test_fn_is_never_unused() {
+    let test_fn = item(&["ui", "tests", "checks"], "K_FN", "fn", Some("mod"));
+    let descriptor = expanded(item(
+        &["ui", "tests", "checks"],
+        "K_D",
+        "const",
+        Some("mod"),
+    ));
+    let m = model(vec![(
+        "test",
+        vec![frag("ui", vec![descriptor, test_fn], vec![])],
+    )]);
+    let cands = m.pub_candidates();
+    assert_eq!(cands.len(), 1);
+    assert_eq!(
+        (cands[0].kind.as_str(), cands[0].usage),
+        ("fn", PubUsage::DispatchReached)
+    );
 }
 
 // --- the cross-config global hash join (a `+test`/bench/integration edge to a

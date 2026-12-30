@@ -231,6 +231,26 @@ fn scan_rust_comments(abs_path: &Path, rel: &Path, out: &mut Vec<Directive>) {
 /// line, so item-targeted findings like `unused-pub` get the more precise
 /// scope. Both anchors share the same `origin`, so the
 /// stale-expect dedup collapses them back into one source-level directive.
+/// Can a directive *macro* be pasted above `line` of a Rust file? Only where
+/// an item starts, its attributes and docs included: below an attribute the
+/// call would become the attribute's item (`#[component]` then panics on it),
+/// inside another macro's input it is just unexpected tokens. The comment
+/// form fits anywhere.
+pub(crate) fn macro_fits_above(file: &Path, line: u32) -> bool {
+    fn starts_at(items: &[syn::Item], line: usize) -> bool {
+        use syn::spanned::Spanned;
+        items.iter().any(|item| {
+            item.span().start().line == line
+                || matches!(item, syn::Item::Mod(m)
+                    if m.content.as_ref().is_some_and(|(_, inner)| starts_at(inner, line)))
+        })
+    }
+    fs::read_to_string(file)
+        .ok()
+        .and_then(|source| syn::parse_file(&source).ok())
+        .is_some_and(|parsed| starts_at(&parsed.items, line as usize))
+}
+
 fn walk_items(items: &[syn::Item], rel: &Path, out: &mut Vec<Directive>) {
     let mut i = 0;
     while i < items.len() {

@@ -412,7 +412,6 @@ fn build_diagnostic(
         cand,
         ctx.auto_delete,
         &file,
-        span,
         verdict,
         shadow.is_some(),
     );
@@ -426,6 +425,8 @@ fn build_diagnostic(
 ///  - `Unused` + `--fix-auto-delete` + git-tracked-clean → delete.
 ///  - `Unused` + `--fix-auto-delete` + dirty/untracked → deletion as
 ///    `MaybeIncorrect` plus an explanatory note.
+///  - declared through a macro → never deleted; the tighten is shown as
+///    `MaybeIncorrect`.
 ///  - `Unused` without `--fix-auto-delete` → tighten as `MaybeIncorrect`: "unused"
 ///    still has residual blind spots (configs outside the matrix), so the
 ///    suggestion is shown but not auto-applied.
@@ -434,16 +435,15 @@ fn apply_structural_fix(
     cand: &PubCandidate,
     auto_delete: bool,
     file: &Path,
-    span: &wl_ir::Span,
     verdict: PubVerdict,
     shadow_mentioned: bool,
 ) -> (wl_diagnostic::builder::DiagnosticBuilder, bool) {
     // The deletion surface is the WHOLE item (attrs/doc through body) — `span`
     // is rustc's `def_span`, only the signature, so deleting it would orphan a
-    // function's body. `full_span` falls back to `span` only for the
-    // no-editable-surface items that are never deletion candidates anyway.
-    let delete_span = cand.full_span.as_ref().unwrap_or(span);
-    if let Some((sugg, note)) = pick_deletion_fix(auto_delete, file, delete_span, verdict) {
+    // function's body. No `full_span` (a macro had a hand in it), no deletion.
+    let delete_span = cand.full_span.as_ref();
+    let deletion = delete_span.and_then(|s| pick_deletion_fix(auto_delete, file, s, verdict));
+    if let Some((sugg, note)) = deletion {
         // Only a git-clean (recoverable) deletion is MachineApplicable — that
         // is the removal the cascade may build on.
         let removable = sugg.applicability == Applicability::MachineApplicable;
@@ -467,6 +467,9 @@ fn apply_structural_fix(
 fn tighten_note(cand: &PubCandidate, auto_delete: bool, verdict: PubVerdict) -> Option<String> {
     match verdict {
         PubVerdict::IntraCrate => intra_crate_narrow_note(cand),
+        _ if cand.through_macro || (auto_delete && cand.full_span.is_none()) => {
+            Some(THROUGH_MACRO_NOTE.to_owned())
+        }
         // Without this the finding shows a naked `pub(crate)` diff that reads
         // as "will be auto-fixed" — say up front that `--fix` won't act on it.
         PubVerdict::Unused if !auto_delete => Some(
@@ -480,7 +483,9 @@ fn tighten_note(cand: &PubCandidate, auto_delete: bool, verdict: PubVerdict) -> 
 
 /// The first reason an `IntraCrate` narrowing can't be machine-applied.
 fn intra_crate_narrow_note(cand: &PubCandidate) -> Option<String> {
-    let note = if cand.intra_off_home {
+    let note = if cand.through_macro {
+        THROUGH_MACRO_NOTE
+    } else if cand.intra_off_home {
         "every use-site is gated behind a cfg the plain build never compiles \
          (`--target`-only or feature-gated code): `pub(crate)` would trip `dead_code` \
          on that build — narrow by hand if the gate doesn't apply to you"
@@ -506,6 +511,10 @@ fn intra_crate_narrow_note(cand: &PubCandidate) -> Option<String> {
     };
     Some(note.to_owned())
 }
+
+/// Why an item a macro had a hand in is only reported.
+const THROUGH_MACRO_NOTE: &str = "not auto-fixed: a macro rewrites this item and may use its \
+     `pub` on code it generates — narrow or remove it by hand";
 
 /// Why a glob-re-exported item's narrowing is shown, never machine-applied.
 const GLOB_REEXPORT_NARROW_NOTE: &str = "re-exported through a `pub use …::*` glob: if every \
@@ -545,14 +554,8 @@ fn build_tighten_suggestion(
         // narrow could break code the engine never judged.
         // A glob re-export joins too: narrowing every item behind
         // `pub use m::*` leaves it re-exporting nothing (`unused_imports`).
-        PubVerdict::IntraCrate
-            if cand.intra_off_home
-                || cand.dead_members
-                || cand.dead_fields
-                || cand.narrow_unmask.is_some()
-                || cand.glob_reexported
-                || shadow_mentioned =>
-        {
+        // And an item declared through a macro: see `THROUGH_MACRO_NOTE`.
+        PubVerdict::IntraCrate if shadow_mentioned || intra_crate_narrow_note(cand).is_some() => {
             Applicability::MaybeIncorrect
         }
         PubVerdict::IntraCrate => Applicability::MachineApplicable,

@@ -406,3 +406,15 @@ fn item_anchor_line_none_for_unsupported_kinds() {
     // syn::Item::ExternCrate, ForeignMod, Macro etc. → also None.
     assert_eq!(item_anchor_line(&parse_one("extern crate foo;")), None);
 }
+
+#[test]
+fn macro_form_fits_only_where_an_item_starts() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("lib.rs");
+    let source = "#[component]\npub fn a() {}\n\nmod m {\n    pub fn b() {}\n}\n\
+        bitflags! {\n    pub struct C;\n}\n/// Doc.\npub fn d() {}\n";
+    std::fs::write(&file, source).unwrap();
+    let fits: Vec<u32> = (1..=11).filter(|&l| macro_fits_above(&file, l)).collect();
+    // Not 2 (below an attribute), 8 (macro input) or 11 (below a doc comment).
+    assert_eq!(fits, [1, 4, 5, 7, 10]);
+}

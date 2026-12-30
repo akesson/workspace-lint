@@ -188,38 +188,6 @@ impl From<&str> for GlobPattern {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn glob_set_returns_none_for_empty() {
-        assert!(glob_set(&[]).is_none());
-    }
-
-    #[test]
-    fn glob_set_matches_canonical_path_patterns() {
-        let set = glob_set(&[GlobPattern::from("*Error")]).unwrap();
-        assert!(set.is_match("MyError"));
-        assert!(!set.is_match("Thing"));
-    }
-
-    #[test]
-    fn globs_glob_set_is_empty_set_for_no_patterns() {
-        assert!(!Globs::default().glob_set().is_match("anything"));
-    }
-
-    #[test]
-    fn per_crate_resolves_override_then_global() {
-        let pc = PerCrate::new(
-            "global",
-            [("special".to_string(), "override")].into_iter().collect(),
-        );
-        assert_eq!(*pc.for_crate("special"), "override");
-        assert_eq!(*pc.for_crate("other"), "global");
-    }
-}
-
 /// One or more glob patterns: accepts either a bare string or a list, so
 /// `include = "**/*.rs"` and `include = ["a", "b"]` both parse.
 #[derive(Debug, Clone, Default)]
@@ -278,5 +246,37 @@ impl<'de> Deserialize<'de> for Globs {
             OneOrMany::One(g) => Globs(vec![g]),
             OneOrMany::Many(v) => Globs(v),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn glob_set_returns_none_for_empty() {
+        assert!(glob_set(&[]).is_none());
+    }
+
+    #[test]
+    fn glob_set_matches_canonical_path_patterns() {
+        let set = glob_set(&[GlobPattern::from("*Error")]).unwrap();
+        assert!(set.is_match("MyError"));
+        assert!(!set.is_match("Thing"));
+    }
+
+    #[test]
+    fn globs_glob_set_is_empty_set_for_no_patterns() {
+        assert!(!Globs::default().glob_set().is_match("anything"));
+    }
+
+    #[test]
+    fn per_crate_resolves_override_then_global() {
+        let pc = PerCrate::new(
+            "global",
+            [("special".to_string(), "override")].into_iter().collect(),
+        );
+        assert_eq!(*pc.for_crate("special"), "override");
+        assert_eq!(*pc.for_crate("other"), "global");
     }
 }
