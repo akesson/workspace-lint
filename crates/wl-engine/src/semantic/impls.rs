@@ -21,7 +21,7 @@ use super::removal::RemovalSet;
 impl Assembly {
     /// The impl an edge originates in — [`wl_ir::RefEdge::from_impl`]
     /// resolved through its fragment's `impls` table.
-    fn origin_impl<'f>(
+    pub(super) fn origin_impl<'f>(
         frag: &'f ArchivedIrFragment,
         e: &ArchivedRefEdge,
     ) -> Option<&'f ArchivedImplFact> {

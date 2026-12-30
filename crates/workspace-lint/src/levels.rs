@@ -5,8 +5,8 @@
 //! anchors arrive with mixed path bases (workspace-relative and absolute),
 //! so every member carries both forms.
 
-use crate::config;
-use wl_diagnostic::Diagnostic;
+use crate::{config, directives};
+use wl_diagnostic::{Diagnostic, SilenceAnchor};
 use wl_engine::fast::FastModel;
 use wl_lint_api::LintId;
 
@@ -86,10 +86,7 @@ fn crate_dirs(fast: Option<&FastModel>) -> Vec<CrateDir> {
 /// the anchor's path (in either base) against each member's manifest-dir forms.
 /// `None` for a workspace-level anchor or a path outside every member. An empty
 /// (root) relative form is skipped so it can't match every path.
-fn owning_crate<'a>(
-    crate_dirs: &'a [CrateDir],
-    anchor: &wl_diagnostic::SilenceAnchor,
-) -> Option<&'a str> {
+fn owning_crate<'a>(crate_dirs: &'a [CrateDir], anchor: &SilenceAnchor) -> Option<&'a str> {
     let file = anchor.file()?;
     crate_dirs
         .iter()
@@ -102,7 +99,8 @@ fn owning_crate<'a>(
 }
 
 /// Set [`Diagnostic::marker_available`] where the crate owning the anchor
-/// declares the `workspace-lint-marker` dependency: the silence hint offers
+/// declares the `workspace-lint-marker` dependency and the hinted line can
+/// hold an item ([`directives::macro_fits_above`]): the silence hint offers
 /// the `workspace_lint::expect!` macro only where it actually compiles, and
 /// the dependency-free `// workspace-lint: expect(…)` comment everywhere
 /// else (pasting a hint must never be a compile error — the 2026-07-10
@@ -124,9 +122,14 @@ pub(crate) fn mark_marker_availability(fast: Option<&FastModel>, diagnostics: &m
         return;
     }
     let crate_dirs = crate_dirs(fast);
+    let macro_fits = |anchor: &SilenceAnchor| match anchor {
+        SilenceAnchor::Line { file, line } => directives::macro_fits_above(file, *line),
+        _ => true,
+    };
     for d in diagnostics.iter_mut() {
         if let Some(name) = owning_crate(&crate_dirs, &d.silence_anchor)
             && with_marker.contains(name)
+            && macro_fits(&d.silence_anchor)
         {
             d.marker_available = true;
         }

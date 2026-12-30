@@ -1,0 +1,13 @@
+# `Slack` (unused) and `Row` (only used inside `ui`) are declared through an
+# attribute macro: reported, never edited (LeaveDates `Hidden`:
+# `--fix-auto-delete` would have removed `#[component]` and kept the fn). The
+# plain dead fn next to them is deleted as usual.
+[unused-pub]
+publish-hint-threshold = 0
+
+[lints]
+default = "allow"
+unused-pub = "warn"
+
+[engine]
+configs = ["cargo build"]

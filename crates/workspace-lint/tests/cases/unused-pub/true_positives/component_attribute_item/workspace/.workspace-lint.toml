@@ -1,0 +1,9 @@
+[unused-pub]
+publish-hint-threshold = 0
+
+[lints]
+default = "allow"
+unused-pub = "deny"
+
+[engine]
+configs = ["cargo build"]

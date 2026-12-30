@@ -1,0 +1,30 @@
+error: pub fn `Slack` in crate `ui` appears unused — consider removing
+ --> crates/ui/src/lib.rs:9:1
+  |
+  = help: remove the item or its `pub` visibility
+  = note: code compiled under configs outside `[engine] configs` and out-of-workspace consumers may cause false positives
+  = note: not auto-fixed: a macro rewrites this item and may use its `pub` on code it generates — narrow or remove it by hand
+help: tighten to `pub(crate)`
+  |
+9 - pub
+9 + pub(crate)
+  |
+help: if intentional, silence with:
+  |
+9 + // workspace-lint: expect(unused-pub)
+  |
+  = note: `#[deny(workspace_lint::unused_pub)]` on by default
+
+error: pub fn `Row` in crate `ui` is only used inside the crate
+ --> crates/ui/src/lib.rs:13:1
+  |
+  = help: consider `pub(crate)` to tighten visibility
+  = note: not auto-fixed: a macro rewrites this item and may use its `pub` on code it generates — narrow or remove it by hand
+help: tighten to `pub(crate)`
+  |
+13 - pub
+13 + pub(crate)
+  |
+
+workspace-lint: generated 2 errors
+workspace-lint: run `workspace-lint explain <lint>` for the full documentation (unused-pub)

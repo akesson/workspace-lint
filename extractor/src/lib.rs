@@ -380,9 +380,10 @@ fn item_fact(
         trait_item: trait_item_key(tcx, def_id),
         self_type: self_type_key(tcx, def_id),
         visibility,
-        span: span_to_ir(sm, tcx.def_span(def_id)),
+        span: item_span(tcx, sm, def_id),
         full_span: full_item_span(tcx, sm, local_id),
-        vis_span: vis_span_to_ir(tcx, sm, local_id),
+        vis_span: vis_token_span(tcx, local_id).and_then(|s| span_to_ir(sm, s)),
+        through_macro: declared_through_macro(tcx, sm, local_id, kind),
         attrs: export_attrs(tcx, local_id),
         self_kind: assoc_self_kind(tcx, local_id),
         self_copy: assoc_self_copy(tcx, def_id),
@@ -1605,22 +1606,78 @@ impl<'tcx> DeriveOwners<'tcx> {
     }
 }
 
+/// Does `source` open a `{` block — outside comments, literals and the
+/// brackets of an attribute (`#[path("/users/{id}")]`)?
+fn opens_block(source: &str) -> bool {
+    use rustc_lexer::TokenKind::{CloseBracket, OpenBrace, OpenBracket};
+    // Unsigned: under `cfg_attr` the text starts inside the brackets.
+    let mut depth = 0usize;
+    rustc_lexer::tokenize(source, rustc_lexer::FrontmatterAllowed::No).any(|token| {
+        match token.kind {
+            OpenBracket => depth += 1,
+            CloseBracket => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        token.kind == OpenBrace && depth == 0
+    })
+}
+
+/// [`ItemFact::span`]: the item's own, or its macro invocation's.
+fn item_span(
+    tcx: TyCtxt<'_>,
+    sm: &rustc_span::source_map::SourceMap,
+    def_id: DefId,
+) -> Option<Span> {
+    let span = tcx.def_span(def_id);
+    let mut fact = span_to_ir(sm, invocation_span(sm, span))?;
+    fact.from_expansion = span.from_expansion();
+    Some(fact)
+}
+
+/// `span`, or for an item out of stacked attribute macros (`#[outer] #[inner]
+/// pub fn f`, where `inner` re-emits what `outer` did) the outermost one's
+/// call site: all their output is placed at the one spot. A macro *around* the
+/// item (a bang macro, an attribute on its `mod` or `impl`) is not climbed to;
+/// it can hold many unrelated items. Such an attribute has an opening brace
+/// between it and the item's own.
+fn invocation_span(sm: &rustc_span::source_map::SourceMap, span: RustcSpan) -> RustcSpan {
+    let attribute = |expn: rustc_span::ExpnId| {
+        let data = (expn != rustc_span::ExpnId::root()).then(|| expn.expn_data());
+        data.filter(|d| matches!(d.kind, ExpnKind::Macro(MacroKind::Attr, _)))
+    };
+    let innermost = attribute(span.ctxt().outer_expn());
+    let stacked = |outer: &rustc_span::ExpnData, inner: &rustc_span::ExpnData| {
+        let gap = outer.call_site.between(inner.call_site);
+        sm.span_to_snippet(gap)
+            .is_ok_and(|text| !opens_block(&text))
+    };
+    std::iter::successors(innermost, |data| {
+        attribute(data.parent).filter(|outer| stacked(outer, data))
+    })
+    .last()
+    .map_or(span, |outermost| outermost.call_site)
+}
+
+/// The nearest `#[derive(..)]` expansion at or above `expn`, wherever that
+/// derive was written.
+fn nearest_derive(mut expn: rustc_span::ExpnId) -> Option<rustc_span::ExpnData> {
+    while expn != rustc_span::ExpnId::root() {
+        let data = expn.expn_data();
+        if matches!(data.kind, ExpnKind::Macro(MacroKind::Derive, _)) {
+            return Some(data);
+        }
+        expn = data.parent;
+    }
+    None
+}
+
 /// The nearest `#[derive(..)]` expansion at or above `expn`, provided that
 /// derive was written in source: above it there is only the `#[derive]`
 /// attribute's own expansion before the root. `None` for anything else —
 /// root (hand-written), a bang/attribute macro's output, or a derive nested
 /// inside another macro's expansion.
-fn source_derive(mut expn: rustc_span::ExpnId) -> Option<rustc_span::ExpnData> {
-    let derive = loop {
-        if expn == rustc_span::ExpnId::root() {
-            return None;
-        }
-        let data = expn.expn_data();
-        if matches!(data.kind, ExpnKind::Macro(MacroKind::Derive, _)) {
-            break data;
-        }
-        expn = data.parent;
-    };
+fn source_derive(expn: rustc_span::ExpnId) -> Option<rustc_span::ExpnData> {
+    let derive = nearest_derive(expn)?;
     let mut up = derive.parent;
     while up != rustc_span::ExpnId::root() {
         let data = up.expn_data();
@@ -1813,7 +1870,7 @@ fn span_to_ir(sm: &rustc_span::source_map::SourceMap, span: RustcSpan) -> Option
     })
 }
 
-/// Byte range of a def's **visibility token** (`pub` / `pub(crate)` /
+/// A def's **visibility token** (`pub` / `pub(crate)` /
 /// `pub(in path)`), or `None` when there is no editable token — the `--fix`
 /// tighten write surface. `Node::Item` covers module-level *and* fn-body-nested
 /// items; `ImplItem::vis_span()` is `Some` only for inherent-impl items (rustc
@@ -1822,22 +1879,82 @@ fn span_to_ir(sm: &rustc_span::source_map::SourceMap, span: RustcSpan) -> Option
 /// items, the crate root, ctors, …) has none. An **empty** span is rustc's
 /// lowering of inherited/private visibility (`shrink_to_lo` at the first token),
 /// and an expansion span is a macro-defined token — both are non-surfaces → `None`.
-/// Kept verbatim in sync with the driver copy.
-fn vis_span_to_ir(
-    tcx: TyCtxt<'_>,
-    sm: &rustc_span::source_map::SourceMap,
-    local_id: LocalDefId,
-) -> Option<Span> {
+fn vis_token_span(tcx: TyCtxt<'_>, local_id: LocalDefId) -> Option<RustcSpan> {
     let vs = match tcx.hir_node_by_def_id(local_id) {
         Node::Item(it) => it.vis_span,
         Node::ImplItem(ii) => ii.vis_span()?,
         Node::ForeignItem(fi) => fi.vis_span,
         _ => return None,
     };
-    if vs.is_empty() || vs.from_expansion() {
-        return None;
+    (!vs.is_empty() && !vs.from_expansion()).then_some(vs)
+}
+
+/// Whether the user declared this macro-emitted item
+/// ([`ItemFact::through_macro`]): the source around its name reads like that
+/// declaration.
+///
+/// Written tokens alone prove nothing — a macro reuses them on items it
+/// invents (`#vis fn builder`, `format_ident!("{name}Props")`, a getter
+/// `#vis fn #field`) — so the text itself must read `pub … <kind> <name>`,
+/// or `<kind> <name>` for an item without a visibility token of the user's.
+/// A derive only ever adds items, so nothing it emits is a declaration.
+fn declared_through_macro(
+    tcx: TyCtxt<'_>,
+    sm: &rustc_span::source_map::SourceMap,
+    local_id: LocalDefId,
+    kind: &str,
+) -> bool {
+    let def_id = local_id.to_def_id();
+    if !tcx.def_span(def_id).from_expansion() {
+        return false;
     }
-    span_to_ir(sm, vs)
+    let Some(name) = tcx.opt_item_ident(def_id) else {
+        return false;
+    };
+    if name.span.from_expansion() || nearest_derive(tcx.expn_that_defined(def_id)).is_some() {
+        return false;
+    }
+    let vis = vis_token_span(tcx, local_id);
+    if vis.is_some_and(|vis| name.span.lo() < vis.hi()) {
+        return false;
+    }
+    let reads_as_declaration = sm.span_to_source(name.span, |src, lo, hi| {
+        let written = src.get(lo..hi).unwrap_or_default();
+        let named = written.strip_prefix("r#").unwrap_or(written) == name.name.as_str();
+        let before = src.get(..lo).unwrap_or_default();
+        Ok(named
+            && match vis {
+                Some(vis) => {
+                    let gap = (name.span.lo() - vis.hi()).0 as usize;
+                    let head = lo.checked_sub(gap).and_then(|start| before.get(start..));
+                    head.is_some_and(|head| is_decl_head(head, kind))
+                }
+                None => keyword_before_name(before) == Some(kind),
+            })
+    });
+    reads_as_declaration.unwrap_or(false)
+}
+
+/// The keyword of the declaration whose name `before` runs up to.
+fn keyword_before_name(before: &str) -> Option<&str> {
+    let mut words = before.rsplit(|c: char| c.is_whitespace() || "(){}[],;".contains(c));
+    words.find(|w| !w.is_empty() && *w != "mut")
+}
+
+/// Whether `head` is what stands between a visibility token and the name in
+/// a `kind` declaration: optional qualifiers, then the kind's keyword.
+fn is_decl_head(head: &str, kind: &str) -> bool {
+    let mut words: Vec<&str> = head.split_whitespace().collect();
+    if kind == "static" && words.last() == Some(&"mut") {
+        words.pop();
+    }
+    words.pop() == Some(kind)
+        && words.iter().all(|w| {
+            matches!(
+                *w,
+                "const" | "async" | "unsafe" | "safe" | "extern" | "auto"
+            ) || w.starts_with('"')
+        })
 }
 
 /// The whole-item deletion surface ([`ItemFact::full_span`]): the item
@@ -1854,6 +1971,9 @@ fn full_item_span(
 ) -> Option<Span> {
     let hir_id = tcx.local_def_id_to_hir_id(local_id);
     let body = tcx.hir_span_with_body(hir_id);
+    if body.from_expansion() {
+        return None;
+    }
     // `Span::to` encloses both operands, so folding over the attribute spans
     // extends `body` leftward to the earliest doc comment / attribute.
     let full = tcx

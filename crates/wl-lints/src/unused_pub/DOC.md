@@ -29,6 +29,16 @@ generated public signature (a builder derive's `build()` returning
 m(&self) }`, `impl Display for Foo`, and `#[derive(..)]` neither keep `Foo`
 alive nor exempt it.
 
+**Items declared through a macro.** `#[component] pub fn Card()` is judged
+like any other `pub fn`, at its own line: the attribute rewrites the item,
+but the declaration is yours. An item the macro *invents* — a derive's
+`builder()`, a generated `CardProps`, the fn a `make_fn!(name)` expands to —
+is never reported, since there is no declaration of yours to change; using
+one counts as using your item. A macro's own references count too, so an
+unused item can read as used only inside the crate, or go unreported when a
+generated `pub` signature names it (a `bitflags!` type). The findings are
+report-only (see **Fix behavior**).
+
 **Publish-aware.** The lint can't see consumers outside your workspace, so
 it treats a crate's public API as off-limits **only when the crate declares
 it has external consumers — `publish = true`** (or a registry list) in its
@@ -127,6 +137,11 @@ workspace-lint check unused-pub --allowlist "*Error" --kinds function
 
 `--fix` tightens `pub fn` / `pub struct` / … to `pub(crate)` for items used
 only inside their own crate. It never deletes code.
+
+An item declared through a macro (`#[component] pub fn Card()`) is never
+edited by either flag, narrowed or deleted: the macro may put the same `pub`
+on code it generates, and its attribute is not part of the item the compiler
+sees. The narrowing is shown for you to apply by hand.
 
 **One-pass deletion cascade (`--fix-auto-delete`).** This flag is everything
 `--fix` does, plus: the fix for an item that's unused everywhere becomes

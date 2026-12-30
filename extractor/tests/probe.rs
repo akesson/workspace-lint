@@ -1224,6 +1224,65 @@ fn expansion_probe_span_policy() -> anyhow::Result<()> {
         }
     }
 
+    // 27. (schema 17) `through_macro`: set on a macro-emitted item the user
+    //     declared, never on one the macro invented, even when it is built from the user's `pub` (the
+    //     component's `builder`), a name spanned at the user's (`WidgetProps`)
+    //     or both (the getter derive's `level`, `declare!`'s `extra`).
+    //     Neither has a deletable extent. A source-spanned item is not flagged.
+    {
+        let fact = |tail: &[&str]| {
+            let tail: Vec<String> = std::iter::once("through_macro")
+                .chain(tail.iter().copied())
+                .map(str::to_string)
+                .collect();
+            frag.items
+                .iter()
+                .filter(|it| it.kind != "field")
+                .find(|it| it.path.ends_with(&tail))
+                .unwrap_or_else(|| panic!("no fact for {tail:?}"))
+        };
+        for (tail, expanded, declared) in [
+            (&["Widget"][..], true, true),
+            (&["AsyncWidget"], true, true),
+            (&["PrivateWidget"], true, true),
+            (&["WidgetProps"], true, false),
+            (&["WidgetProps", "builder"], true, false),
+            (&["Gauge", "level"], true, false),
+            (&["Stacked"], true, true),
+            (&["StackedProps"], true, false),
+            (&["Both"], true, true),
+            (&["extra"], true, false),
+            (&["first"], true, true),
+            (&["Original"], true, true),
+            (&["mirror", "Original"], true, false),
+            (&["Gauge"], false, false),
+        ] {
+            let it = fact(tail);
+            ck.expect(
+                span_from_expansion(it) == expanded && it.full_span.is_none() == expanded,
+                it,
+                &format!("from expansion, without a full_span: must be {expanded}"),
+            );
+            ck.expect(
+                it.through_macro == declared,
+                it,
+                &format!("through_macro must be {declared}"),
+            );
+        }
+        let stacked = fact(&["Stacked"]);
+        ck.expect(
+            stacked.span == fact(&["StackedProps"]).span,
+            stacked,
+            "stacked attributes: both macros' output shares one call site",
+        );
+        let first = fact(&["inner", "First"]);
+        ck.expect(
+            first.span != fact(&["inner", "Second"]).span,
+            first,
+            "items under one attributed module keep their own call sites",
+        );
+    }
+
     // 26. Own-impl facts (schema 14, `src/own_impl.rs`): the fragment's
     //     `impls` table lists every local impl of a local ADT with its origin
     //     (an EMPTY `impl T {}` included — no edge needed), and each edge's

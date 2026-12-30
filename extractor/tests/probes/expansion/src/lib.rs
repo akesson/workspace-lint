@@ -221,3 +221,6 @@ passthrough::passthrough! {
 // type is the edge target flags `RefEdge::own_impl`; another type's impl
 // naming it does not.
 pub mod own_impl;
+
+// Declared-by-the-user vs. macro-invented items (check 27, schema 17).
+pub mod through_macro;

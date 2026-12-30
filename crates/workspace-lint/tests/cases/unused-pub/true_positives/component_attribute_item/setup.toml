@@ -1,0 +1,5 @@
+# A directive above the attribute silences the finding on the declaration
+# below it. Injected here so this repo's own dogfood scan doesn't see it.
+[[append]]
+path = "crates/ui/src/lib.rs"
+text = "\n// workspace-lint: expect(unused-pub)\n#[component]\npub fn Silenced() {}\n"

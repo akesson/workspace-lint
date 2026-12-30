@@ -132,13 +132,30 @@ pub struct DefInfo {
     pub full_span: Option<wl_ir::Span>,
     /// The visibility-token span — the `--fix` tighten write surface. `None`
     /// when there is no independently editable token (private, trait-forced,
-    /// macro-generated); see [`wl_ir::ItemFact::vis_span`].
+    /// in a macro definition); see [`wl_ir::ItemFact::vis_span`].
     pub vis_span: Option<wl_ir::Span>,
+    /// Declared by the user, emitted by a macro; see
+    /// [`wl_ir::ItemFact::through_macro`].
+    pub through_macro: bool,
     /// For an assoc fn: how it takes `self` (see [`wl_ir::ItemFact::self_kind`]).
     pub self_kind: Option<String>,
     /// For an impl-block assoc fn: the self type's `Copy`-ness (see
     /// [`wl_ir::ItemFact::self_copy`]).
     pub self_copy: Option<bool>,
+}
+
+impl DefInfo {
+    /// The item is public by a macro's choice: the user declared no such item
+    /// ([`Self::through_macro`]), or declared it without the `pub`.
+    pub(super) fn pub_from_macro(&self) -> bool {
+        let user_wrote_pub = self.through_macro && self.vis_span.is_some();
+        !user_wrote_pub && self.span.as_ref().is_some_and(|s| s.from_expansion)
+    }
+
+    /// The item's own name — the last segment of its path.
+    pub(super) fn name(&self) -> &str {
+        self.path.rsplit("::").next().unwrap_or(&self.path)
+    }
 }
 
 /// One candidate def as the cfg-matrix union sees it: reduced to its
